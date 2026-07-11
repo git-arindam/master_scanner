@@ -1,7 +1,9 @@
-"""Flask UI over the Master Setup scanner. Viewing reads only from Neon; a scan
-runs in a background thread and writes results + pre-rendered charts to Neon."""
+"""Flask UI over the Master Setup scanner. Viewing reads only from Neon. A scan
+can run in a background thread (local use); on Render set VIEWER_ONLY=1 to make
+the deployment read-only (scans run locally via master_setup_publish and sync
+through Neon)."""
 import argparse
-import io
+import os
 import threading
 import datetime as dt
 
@@ -11,8 +13,11 @@ matplotlib.use("Agg")
 from flask import Flask, Response, jsonify, render_template_string, request
 
 import master_setup_db as db
-import master_setup_scanner as ms
-import master_setup_chart as mc
+import master_setup_scanner as ms   # kept so tests can monkeypatch ui.ms.*
+import master_setup_chart as mc     # kept so tests can monkeypatch ui.mc.*
+import master_setup_publish as mp
+
+VIEWER_ONLY = bool(os.environ.get("VIEWER_ONLY"))
 
 app = Flask(__name__)
 
@@ -33,54 +38,32 @@ def _worker(universe):
     _set(running=True, stage="scanning", done=0, total=0, error=None,
          message="Fetching universe ...", n_triggered=0, n_coiled=0, failed=0)
     try:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        params = dict(mc.DEFAULT_PARAMS)
-        syms = ms.fetch_universe(universe)
-        _set(total=len(syms), message=f"Scanning {len(syms)} symbols ...")
-        results, failed = [], 0
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            futs = {ex.submit(ms.scan_symbol, s, params): s for s in syms}
-            done = 0
-            for f in as_completed(futs):
-                done += 1
-                r, reason = f.result()
-                if r is not None:
-                    results.append(r)
-                elif reason == "download_failed":
-                    failed += 1
-                if done % 10 == 0:
-                    _set(done=done, failed=failed)
-        _set(done=len(syms), failed=failed, stage="charting",
-             message=f"Rendering {len(results)} charts ...")
-        charts = {}
-        for r in results:
-            png, _ = mc.render_chart_png(r["symbol"], params)
-            if png is not None:
-                charts[r["symbol"]] = png
-        conn = db.get_conn()
-        try:
-            scan_date = dt.date.today()
-            db.save_scan(conn, scan_date,
-                         dt.datetime.now(dt.timezone.utc), universe, results, charts)
-            db.prune(conn, keep=7)
-        finally:
-            conn.close()
-        n_trig = sum(1 for r in results if r["state"] == "TRIGGERED")
-        n_coil = sum(1 for r in results if r["state"] == "COILED")
-        msg = f"Done — {n_trig} triggered, {n_coil} coiled."
-        if failed > len(syms) // 2:
-            msg += (f"  WARNING: Yahoo blocked {failed}/{len(syms)} symbols — "
-                    "results may be partial; try again or run locally.")
-        _set(running=False, stage="done", n_triggered=n_trig, n_coiled=n_coil,
-             failed=failed, message=msg)
+        def prog(**kw):                       # stream publish_scan progress into JOB
+            _set(**{k: v for k, v in kw.items()
+                    if k in ("stage", "done", "total", "failed", "message")})
+        s = mp.publish_scan(universe, progress=prog)
+        msg = f"Done — {s['n_triggered']} triggered, {s['n_coiled']} coiled."
+        if s["failed"] > s["total"] // 2:
+            msg += (f"  WARNING: Yahoo blocked {s['failed']}/{s['total']} symbols — "
+                    "run the scan locally (residential IP) for full results.")
+        _set(running=False, stage="done", n_triggered=s["n_triggered"],
+             n_coiled=s["n_coiled"], failed=s["failed"], message=msg)
     except Exception as e:
         _set(running=False, stage="error", error=f"{type(e).__name__}: {e}",
              message=f"Scan failed: {type(e).__name__}: {e}")
 
 
+@app.route("/api/config")
+def api_config():
+    return jsonify({"viewer_only": VIEWER_ONLY})
+
+
 @app.route("/api/run", methods=["POST"])
 def api_run():
     global _THREAD
+    if VIEWER_ONLY:
+        return jsonify({"error": "This deployment is read-only. "
+                        "Scans run locally and sync via the database."}), 403
     with _LOCK:
         if JOB["running"]:
             return jsonify({"error": "A scan is already running."}), 409
@@ -294,23 +277,47 @@ async function selDate(d,btn){
   if(btn)btn.classList.add("sel");
   rows=await (await fetch("/api/results/"+encodeURIComponent(d))).json(); render();
 }
+let VIEWER_ONLY=false, _running=false;
+// Continuous, error-TOLERANT polling: a dropped request (free dyno busy mid-scan)
+// must never freeze the UI — we always reschedule, and always reflect true state.
 async function poll(){
-  const j=await (await fetch("/api/status")).json();
-  $("#msg").textContent=j.message;
-  $("#bar").style.display=j.running?"block":"none";
-  $("#barfill").style.width=j.total?Math.round(100*j.done/j.total)+"%":"0%";
-  $("#run").disabled=j.running;
-  if(j.running){ setTimeout(poll,1000); }
-  else if(window._wasRunning){ window._wasRunning=false; loadDates(); }
+  try{
+    const j=await (await fetch("/api/status")).json();
+    $("#msg").textContent=j.message||"";
+    const pct=j.total?Math.round(100*j.done/j.total):(j.running?5:0);
+    $("#bar").style.display=j.running?"block":"none";
+    $("#barfill").style.width=pct+"%";
+    if(!VIEWER_ONLY){
+      $("#run").disabled=j.running; $("#uni").disabled=j.running;
+      $("#run").textContent=j.running?"Scanning…":"Run scan";
+    }
+    if(_running && !j.running) loadDates();   // scan just finished -> refresh dates
+    _running=j.running;
+  }catch(e){ /* transient hiccup — keep polling, don't freeze */ }
+  setTimeout(poll,1500);
 }
 $("#run").onclick=async()=>{
   const uni=$("#uni").value;
-  const r=await fetch("/api/run",{method:"POST",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({universe:uni})});
-  if(r.status===409){$("#msg").textContent="A scan is already running.";return;}
-  window._wasRunning=true; poll();
+  $("#run").disabled=true; $("#run").textContent="Scanning…";   // instant feedback
+  try{
+    const r=await fetch("/api/run",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({universe:uni})});
+    if(r.status===409){$("#msg").textContent="A scan is already running.";}
+    else if(r.status===403){$("#msg").textContent="Read-only deployment — scans run locally.";}
+  }catch(e){ $("#msg").textContent="Couldn't start scan (server busy) — try again."; }
 };
-loadDates(); poll();
+async function applyConfig(){
+  try{ VIEWER_ONLY=!!(await (await fetch("/api/config")).json()).viewer_only; }
+  catch(e){ VIEWER_ONLY=false; }
+  if(VIEWER_ONLY){
+    $("#run").style.display="none"; $("#uni").style.display="none";
+    const n=document.createElement("span");
+    n.style.cssText="color:var(--mut);font-size:12px";
+    n.textContent="Read-only — scans run locally & sync via the database";
+    document.querySelector("header").appendChild(n);
+  }
+}
+(async()=>{ await applyConfig(); loadDates(); poll(); })();
 </script></body></html>
 """
 

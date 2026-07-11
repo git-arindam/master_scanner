@@ -8,5 +8,7 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.7"        # numpy 1.26.4 / pandas 2.2.2 have cp312 wheels
+      - key: VIEWER_ONLY
+        value: "1"             # Render is a READ-ONLY viewer; scans run locally
       - key: DATABASE_URL
         sync: false            # set the Neon connection string in the Render dashboard
