@@ -1,0 +1,9 @@
+flask==3.0.3
+gunicorn==22.0.0
+pandas==2.2.2
+numpy==1.26.4
+matplotlib==3.9.0
+yfinance==0.2.40
+requests==2.32.3
+tqdm==4.66.4
+psycopg2-binary==2.9.9
