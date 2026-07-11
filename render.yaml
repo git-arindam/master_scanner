@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: master-setup-scanner
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn master_setup_ui:app --workers 1 --timeout 120 --bind 0.0.0.0:$PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"        # numpy 1.26.4 / pandas 2.2.2 have cp312 wheels
+      - key: DATABASE_URL
+        sync: false            # set the Neon connection string in the Render dashboard
